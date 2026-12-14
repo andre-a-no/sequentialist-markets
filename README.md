@@ -8,7 +8,21 @@ library and performs no network or file operations.
 
 From a local checkout, run `python -m pip install .`.
 
-## Public API
+## Streaming replay
+
+[PaperBook and PaperPortfolio](docs/paper-book.md) track resting orders,
+public depth, partial fills and net P&L in memory. Pass one normalized
+event at a time. The replay distinguishes a touch from a trade through a
+limit and labels executions against visible depth separately.
+Public data alone cannot guarantee an exchange fill.
+
+| Interface | Purpose |
+|---|---|
+| `PaperBook` | Submit or cancel simulated orders, apply events, inspect depth and fill history. |
+| `Position` | Track signed units, average cost, realized and unrealized P&L, fees and funding. |
+| `PaperPortfolio` | Route interleaved symbol events and total P&L in a common quote currency. |
+
+## Standalone functions
 
 | Function | Contract |
 |---|---|

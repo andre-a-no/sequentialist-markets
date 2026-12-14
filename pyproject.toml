@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "sequentialist-markets"
 version = "0.1.0"
-description = "Independent utilities for market data, contract arithmetic and risk measurement"
+description = "Market utilities, in-memory order replay and position accounting"
 readme = "README.md"
 requires-python = ">=3.10"
 dependencies = []

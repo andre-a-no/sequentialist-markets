@@ -1,9 +1,40 @@
 # sequentialist-markets
 
-Planned application software for market/risk workflows and strategy deterioration.
+Independent Python utilities for market data, contract arithmetic and risk
+measurement. Python 3.10 or later is required. The package uses the standard
+library and performs no network or file operations.
 
-**Planning only:** this repository has no source package, public API, executable
-example, backtest or validated trading strategy.
+## Installation
+
+From a local checkout, run `python -m pip install .`.
+
+## Public API
+
+| Function | Contract |
+|---|---|
+| `as_of_index(timestamps, cutoff)` | Last available observation in sorted input, including ties, or `None` if no observation qualifies. |
+| `walk_forward(size, *, history, horizon, step, gap=0)` | Iterator over complete pairs of half-open slices, measured in observations. |
+| `round_quantity(quantity, step)` | Largest nonnegative lot multiple at or below the supplied quantity. |
+| `funding_cashflow(quantity, mark, rate)` | Signed payment in quote units for one settlement of a linear contract. A credit is positive. |
+| `max_drawdown(equity)` | Largest observed loss from a preceding peak, as a nonnegative fraction. |
+
+Use availability times for temporal lookups. The two contract functions accept
+finite `decimal.Decimal` arguments. Drawdown depends on the sampling frequency
+and assumes the caller has accounted for external cash movements.
+
+### Standalone example
+
+```python
+from decimal import Decimal
+from sequentialist_markets import round_quantity
+
+assert round_quantity(Decimal("3.87"), Decimal("0.25")) == Decimal("3.75")
+```
+
+### Tests
+
+After installation, run `python -m unittest discover -s tests`. The tests use
+synthetic inputs and run offline.
 
 ## Conceptual framework: the Sequentialist ecosystem
 
@@ -45,18 +76,9 @@ automatically establish a guarantee in another.
 
 ### This package's role
 
-**Layer: proposed domain application; planning only.** Markets is intended for
-market/risk workflows and strategy deterioration. Market-specific states, costs,
-constraints and decisions would belong here; inference, search and interaction
-algorithms would remain in `sequential-*`. Durable execution and presentation
-would reuse engineering packages through explicit integrations. There is no
-implemented trading system, API or performance guarantee.
+The market utilities implement small, independently testable operations.
+Applications own their decisions, constraints and execution. This package
+provides no trading policy, order routing or performance guarantee.
 
-## Current work
-
-The planning branch records candidate uses and unresolved design questions.
-Those proposals are not implemented features or installation instructions.
-
-See the [branch README](https://github.com/andre-a-no/sequentialist-markets/blob/docs/planned-scope-and-discovery/README.md)
-and its [overview](https://github.com/andre-a-no/sequentialist-markets/blob/docs/planned-scope-and-discovery/docs/overview.md)
-for the proposed scope and boundaries.
+The [planning overview](https://github.com/andre-a-no/sequentialist-markets/blob/docs/planned-scope-and-discovery/docs/overview.md)
+describes ideas beyond the public API listed above.

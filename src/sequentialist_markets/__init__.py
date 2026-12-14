@@ -3,7 +3,7 @@
 from .contracts import funding_cashflow, round_quantity
 from .depth import Depth, Level
 from .feed import DepthUpdate, Event, Funding, Mark, Snapshot, Trade
-from .paper import Fill, Order, PaperBook, SequenceError, Submission
+from .paper import Fill, FillMode, Order, PaperBook, SequenceError, Submission
 from .pnl import Position
 from .portfolio import PaperPortfolio, PortfolioPnL
 from .risk import max_drawdown
@@ -14,6 +14,7 @@ __all__ = [
     "DepthUpdate",
     "Event",
     "Fill",
+    "FillMode",
     "Funding",
     "Level",
     "Mark",

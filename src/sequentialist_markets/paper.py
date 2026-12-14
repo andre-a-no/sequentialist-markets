@@ -1,4 +1,4 @@
-"""Conservative, single-writer replay of one linear instrument."""
+"""Single-writer replay of one linear instrument with configurable passive fills."""
 
 from collections import OrderedDict, deque
 from dataclasses import dataclass, replace
@@ -9,6 +9,10 @@ from .contracts import _finite, funding_cashflow
 from .depth import ZERO, Depth, Level, MarketDepth
 from .feed import DepthUpdate, Event, Funding, Mark, Side, Snapshot, Trade
 from .pnl import Position, _add, _product
+
+
+FillMode = Literal["strict", "queue", "touch"]
+Evidence = Literal["trade_through", "depth", "queue", "touch"]
 
 
 class SequenceError(ValueError):
@@ -33,6 +37,7 @@ class Order:
     status: Literal["open", "partial", "filled", "cancelled"] = "open"
     last_touch: int | None = None
     cancel_reason: str | None = None
+    external_ahead: Decimal | None = None
 
     @property
     def remaining(self) -> Decimal:
@@ -49,7 +54,7 @@ class Fill:
     quantity: Decimal
     price: Decimal
     fee: Decimal
-    evidence: Literal["trade_through", "depth"]
+    evidence: Evidence
     closed_quantity: Decimal
     realized: Decimal
     position_after: Decimal
@@ -63,7 +68,7 @@ class Fill:
 
     @property
     def liquidity(self) -> str:
-        return "maker" if self.evidence == "trade_through" else "taker"
+        return "taker" if self.evidence == "depth" else "maker"
 
 
 @dataclass(frozen=True, slots=True)
@@ -77,6 +82,9 @@ class PaperBook:
 
     Feed events in contiguous local sequence order. Commands take effect
     between events. All prices, quantities and fee rates are Decimals.
+    By default a passive fill requires a trade strictly through the limit.
+    Select "queue" to debit visible volume ahead on a touch, or "touch"
+    to assume first priority over external liquidity at that price.
     Use a single writer and retain returned fills for a permanent ledger.
     """
 
@@ -88,11 +96,15 @@ class PaperBook:
         taker_fee: Decimal = ZERO,
         position: Position | None = None,
         history: int = 1024,
+        fill_mode: FillMode = "strict",
     ) -> None:
         if not isinstance(symbol, str) or not symbol.strip():
             raise ValueError("symbol must be a nonempty string")
         if type(history) is not int or history < 1:
             raise ValueError("history must be a positive integer")
+        if fill_mode not in ("strict", "queue", "touch"):
+            raise ValueError("fill_mode must be strict, queue or touch")
+        self._fill_mode = fill_mode
         _finite(maker_fee, taker_fee)
         if position is not None and not isinstance(position, Position):
             raise TypeError("position must be a Position")
@@ -109,6 +121,11 @@ class PaperBook:
         self._history = history
         self._done: OrderedDict[str, Order] = OrderedDict()
         self._fills: deque[Fill] = deque(maxlen=history)
+
+    @property
+    def fill_mode(self) -> FillMode:
+        """Passive execution policy for the lifetime of this book."""
+        return self._fill_mode
 
     @property
     def symbol(self) -> str:
@@ -190,8 +207,9 @@ class PaperBook:
         return self.position.qty > 0 if side == "sell" else self.position.qty < 0
 
     def _execute(
-        self, order: Order, quantity: Decimal, price: Decimal, sequence: int, *, maker: bool
+        self, order: Order, quantity: Decimal, price: Decimal, sequence: int, *, evidence: Evidence
     ) -> tuple[Order, Fill]:
+        maker = evidence != "depth"
         before = self.position
         closed = min(quantity, before.qty.copy_abs()) if self._can_reduce(order.side) else ZERO
         fee = _product(_product(quantity, price), self._maker_fee if maker else self._taker_fee)
@@ -200,7 +218,7 @@ class PaperBook:
         filled = _add(order.filled, quantity)
         order = replace(order, filled=filled, status="filled" if filled == order.quantity else "partial")
         fill = Fill(self.symbol, sequence, order.order_id, order.side, quantity,
-                    price, fee, "trade_through" if maker else "depth", closed,
+                    price, fee, evidence, closed,
                     _add(after.realized, before.realized.copy_negate()), after.qty)
         self._position = after
         self._fills.append(fill)
@@ -266,16 +284,31 @@ class PaperBook:
             price = depth.prices[best]
             size = min(order.remaining, depth.remaining[price])
             assert self.sequence is not None
-            order, fill = self._execute(order, size, price, self.sequence, maker=False)
+            order, fill = self._execute(order, size, price, self.sequence, evidence="depth")
             depth.consume(price, size)
             fills.append(fill)
         if order.remaining:
             if limit is None:
                 order = self._cancel(order, "insufficient_depth")
             else:
+                if self.fill_mode == "queue" and self._market.initialized:
+                    visible = self._market.sides[side].remaining.get(limit, ZERO)
+                    order = replace(order, external_ahead=visible)
                 self._orders[order_id] = order
                 self._queues[side].setdefault(limit, {})[order_id] = None
         return Submission(order, tuple(fills))
+
+    def _refresh_queues(self) -> None:
+        # A first snapshot places the visible level ahead. Thereafter adds
+        # join the back and size reductions remove volume from the back first.
+        for side, levels in self._queues.items():
+            external = self._market.sides[side].remaining
+            for price, orders in levels.items():
+                visible = external.get(price, ZERO)
+                for key in orders:
+                    order = self._orders[key]
+                    if order.external_ahead is None or order.external_ahead > visible:
+                        self._orders[key] = replace(order, external_ahead=visible)
 
     def _trade(self, trade: Trade) -> tuple[Fill, ...]:
         passive = _opposite(trade.aggressor)
@@ -283,30 +316,56 @@ class PaperBook:
         if trade.quantity <= 0 or trade.price <= 0:
             raise ValueError("trade price and quantity must be positive")
         self._position = self.position.marked(trade.price)
-        self._market.sides[passive].print_at(passive, trade.price, trade.quantity)
         levels = self._queues[passive]
         fills = []
         available = trade.quantity
+        # Each order's external_ahead includes the same external prefix.
+        # Pay for that prefix only once, even across several local orders.
+        spent_ahead = ZERO
         for price in sorted(levels, reverse=passive == "buy"):
-            if price == trade.price:
-                for key in levels.get(price, ()):
-                    self._orders[key] = replace(self._orders[key], last_touch=trade.sequence)
-                break
+            touch = price == trade.price
             through = trade.price < price if passive == "buy" else trade.price > price
-            if not through:
+            if not (touch or through):
                 break
             for key in tuple(levels.get(price, ())):
                 live = self._orders.get(key)
+                if live is None:  # an earlier fill may have invalidated a reduce-only exit
+                    continue
+                evidence: Evidence = "trade_through"
+                if touch:
+                    live = replace(live, last_touch=trade.sequence)
+                    self._orders[key] = live
+                    if self.fill_mode == "strict":
+                        continue
+                    if self.fill_mode == "queue":
+                        if live.external_ahead is None:
+                            continue  # unknown until the first snapshot
+                        ahead = _add(live.external_ahead, spent_ahead.copy_negate())
+                        debit = min(ahead, available)
+                        spent_ahead = _add(spent_ahead, debit)
+                        available = _add(available, debit.copy_negate())
+                        live = replace(live, external_ahead=_add(ahead, debit.copy_negate()))
+                        self._orders[key] = live
+                        evidence = "queue"
+                    else:
+                        evidence = "touch"
+                elif live.external_ahead:
+                    # A strictly worse print has swept this entire external level.
+                    live = replace(live, external_ahead=ZERO)
+                    self._orders[key] = live
                 if not available:
-                    break
-                if live is None:
                     continue
                 quantity = min(available, live.remaining)
                 if live.reduce_only:
                     quantity = min(quantity, self.position.qty.copy_abs())
-                _, fill = self._execute(live, quantity, price, trade.sequence, maker=True)
+                _, fill = self._execute(live, quantity, price, trade.sequence, evidence=evidence)
                 fills.append(fill)
                 available = _add(available, quantity.copy_negate())
+
+        # Strict replay retains the original public tape. In queue and touch
+        # replay the amount diverted to local orders cannot also spend depth.
+        external = trade.quantity if self.fill_mode == "strict" else _add(spent_ahead, available)
+        self._market.sides[passive].print_at(passive, trade.price, external)
         return tuple(fills)
 
     def apply(self, event: Event) -> tuple[Fill, ...]:
@@ -331,6 +390,8 @@ class PaperBook:
             fills = self._trade(event)
         elif isinstance(event, (Snapshot, DepthUpdate)):
             self._market.apply(event)
+            if self.fill_mode == "queue":
+                self._refresh_queues()
         elif isinstance(event, Mark):
             self._position = self.position.marked(event.price)
         elif isinstance(event, Funding):

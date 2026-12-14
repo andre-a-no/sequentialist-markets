@@ -12,8 +12,10 @@ From a local checkout, run `python -m pip install .`.
 
 [PaperBook and PaperPortfolio](docs/paper-book.md) track resting orders,
 public depth, partial fills and net P&L in memory. Pass one normalized
-event at a time. The replay distinguishes a touch from a trade through a
-limit and labels executions against visible depth separately.
+event at a time. By default a resting limit order fills only when a trade
+passes through its price. Set `fill_mode="queue"` to model visible volume
+ahead at the limit or `fill_mode="touch"` to assume first priority over
+external orders. Each execution records which rule triggered it.
 Public data alone cannot guarantee an exchange fill.
 
 | Interface | Purpose |

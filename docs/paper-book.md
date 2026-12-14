@@ -8,8 +8,8 @@ No account connection is required.
 ## Replay a position exit
 
 A known opening position of two units has an average cost of 10. An exit
-rests at 12. A print at 12 establishes a touch, with no evidence of queue
-priority. Each subsequent buy above the limit can close at most its own size.
+rests at 12. In the default strict mode, a print at 12 only records a touch.
+Each subsequent buy above the limit can close at most its own size.
 
 ```python
 from decimal import Decimal as D
@@ -35,6 +35,44 @@ assert book.order("exit").status == "filled"
 assert book.open_orders == ()
 assert book.position.net == D("3.976")
 ```
+
+## Passive fill modes
+
+Choose `fill_mode` when creating each book. The setting is fixed for the
+life of the book. All three modes allow a fill when an opposing trade passes
+through the limit. They differ when it trades **exactly at the limit**.
+
+| Mode | Treatment of an opposing trade at the limit |
+|---|---|
+| `"strict"` (default) | Record `last_touch` and keep the order resting. |
+| `"queue"` | Consume visible volume ahead first. Only the excess can fill the order. |
+| `"touch"` | Give local orders priority over external volume. Works with a trade-only feed. |
+
+For example, two units are already bid at 10 when a new bid for five arrives.
+An incoming sale of three at 10 fills zero, one or three units of the new bid.
+
+```python
+from decimal import Decimal as D
+from sequentialist_markets import PaperBook, Snapshot, Trade
+
+def filled(mode):
+    book = PaperBook("X", fill_mode=mode)
+    book.apply(Snapshot("X", 1, bids=((D(10), D(2)),), asks=()))
+    book.submit("bid", "buy", D(5), limit=D(10))
+    book.apply(Trade("X", 2, "sell", D(10), D(3)))
+    return book.order("bid").filled
+
+assert [filled(m) for m in ("strict", "queue", "touch")] == [D(0), D(1), D(3)]
+```
+
+In queue mode, `order.external_ahead` estimates the visible quantity in
+front of the order at its price, excluding earlier local orders. Until the
+first snapshot arrives, the estimate is `None` and touches cannot fill the
+order. The first snapshot puts all visible size ahead of existing orders.
+An absent level counts as zero, so supply depth covering the simulated
+prices. A newly submitted order starts behind all visible size at its level.
+Later additions join the back. A size reduction removes volume from the back
+first. These rules estimate queue rank from aggregate depth.
 
 ## Input contract
 
@@ -69,9 +107,15 @@ The prior book still exposes its last state, which may be stale.
 
 | Evidence | Rule |
 |---|---|
-| `trade_through` | A resting bid needs an aggressive sale strictly below its limit. A resting ask needs an aggressive purchase strictly above it. The model executes at the resting limit and charges the maker rate. |
+| `trade_through` | An aggressive sale trades strictly below a resting bid or an aggressive purchase trades strictly above a resting ask. |
+| `queue` | An opposing trade at the limit has volume left after consuming the estimated queue ahead. |
+| `touch` | An opposing trade at the limit has volume left for a local order under the optimistic priority assumption. |
 | `depth` | An incoming market or marketable limit order consumes currently available external levels, best first, at each level's price. The model charges the taker rate. |
-| No fill | A print exactly at the limit records `last_touch`. A change in the best quote, a mark, a funding event or a disappearing level cannot close a resting order. |
+
+All passive fills execute at the resting limit and incur the maker rate.
+An opposing print at the limit records `last_touch` even if it fills the order.
+A change in the best quote, a mark, a funding event or a disappearing level
+alone cannot close a resting order.
 
 Each print has one shared volume budget for simulated orders. Better prices
 have priority, then earlier orders at the same price. A level may be crossed
@@ -107,8 +151,10 @@ assert book.cancel("request").remaining == D(3)
 - A limit order rests until filled or cancelled. A market order requires a
   snapshot and cancels any remainder immediately. A trade-only feed supports
   passive limit orders. Supply up-to-date depth for taking liquidity.
-- Public prints clear better external levels on the passive side and debit
-  the printed level. A repeated quote cannot restore spent units. At a
+- Public prints clear better external levels on the passive side. Strict mode
+  debits the printed level by the full print size. Queue and touch modes
+  debit it only by the volume left after local fills, including any volume
+  spent on the queue ahead. A repeated quote cannot restore spent units. At a
   surviving level only an increase in reported size adds capacity. A level
   removed and later reintroduced receives its newly reported size.
 - `post_only=True` rejects marketable submissions. The book rejects orders

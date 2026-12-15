@@ -27,9 +27,10 @@ Public data alone cannot guarantee an exchange fill.
 ## Build a paper strategy
 
 [StrategyBuilder](docs/strategy-builder.md) combines ordered conditions, signed
-position targets, cancellations and portfolio checks. Run the same rules on
-individual events or replay a stream. Each step reports the chosen rule,
-orders, executions, P&L and any refusal. [Примеры на русском](docs/strategy-builder.ru.md).
+position targets, order grids and portfolio checks. Use [StrategyGraph](docs/strategy-builder.md#declare-a-graph-and-a-grid)
+to describe the calculations and rules in a dictionary or JSON. Both APIs
+run on the same books and report node values, the chosen rule, order changes,
+fills, P&L and any refusal. [Примеры на русском](docs/strategy-builder.ru.md).
 
 ```python
 from decimal import Decimal as D
@@ -52,8 +53,9 @@ assert run.apply(Trade("X", 2, "sell", D(8), D(1))).fills[0].quantity == 1
 assert run.portfolio["X"].open_orders[0].remaining == 1
 ```
 
-Rules run after the observation. Each symbol has at most one working order
-in a strategy run. Legs can fill independently. Use a fresh set of books for
+Rules run after the observation. A `Grid` can maintain several post-only
+orders on one symbol. Updating one level preserves queue priority on
+unchanged levels. Legs can fill independently. Use a fresh set of books for
 each simulation. No exchange account or live connection is involved.
 
 ## Standalone functions

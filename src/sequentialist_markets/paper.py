@@ -38,6 +38,7 @@ class Order:
     last_touch: int | None = None
     cancel_reason: str | None = None
     external_ahead: Decimal | None = None
+    key: str | None = None
 
     @property
     def remaining(self) -> Decimal:
@@ -58,6 +59,7 @@ class Fill:
     closed_quantity: Decimal
     realized: Decimal
     position_after: Decimal
+    key: str | None = None
 
     @property
     def closed_position(self) -> bool:
@@ -224,7 +226,7 @@ class PaperBook:
         order = replace(order, filled=filled, status="filled" if filled == order.quantity else "partial")
         fill = Fill(self.symbol, sequence, order.order_id, order.side, quantity,
                     price, fee, evidence, closed,
-                    _add(after.realized, before.realized.copy_negate()), after.qty)
+                    _add(after.realized, before.realized.copy_negate()), after.qty, order.key)
         self._position = after
         self._fills.append(fill)
         if order.status == "filled":
@@ -249,16 +251,21 @@ class PaperBook:
         limit: Decimal | None = None,
         reduce_only: bool = False,
         post_only: bool = False,
+        key: str | None = None,
     ) -> Submission:
         """Submit a GTC limit or a depth-limited IOC market order.
 
         Orders crossing a simulated order of the same account are rejected.
         A limit entered without a depth feed is treated as resting.
+        An optional caller label follows the order through its fills.
+        The book uses order_id for identity and cancellation.
         """
         self._require_sync()
         other = _opposite(side)
         if not isinstance(order_id, str) or not order_id.strip():
             raise ValueError("order_id must be a nonempty string")
+        if key is not None and (not isinstance(key, str) or not key.strip()):
+            raise ValueError("key must be a nonempty string")
         if order_id in self._orders or order_id in self._done:
             raise ValueError("duplicate order_id")
         _finite(quantity)
@@ -283,7 +290,7 @@ class PaperBook:
         if post_only and depth.prices and crosses(depth.prices[best]):
             raise ValueError("post-only order would take liquidity")
 
-        order = Order(order_id, side, quantity, limit, reduce_only, self.sequence)
+        order = Order(order_id, side, quantity, limit, reduce_only, self.sequence, key=key)
         fills = []
         while order.remaining and depth.prices and crosses(depth.prices[best]):
             price = depth.prices[best]

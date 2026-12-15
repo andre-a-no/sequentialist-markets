@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from decimal import Decimal
 from fractions import Fraction
 from types import MappingProxyType
@@ -13,9 +13,18 @@ from typing import Literal
 from .contracts import _finite
 from .depth import Depth
 from .feed import DepthUpdate, Event, Funding, Mark, Side, Snapshot, Trade
+from .graph import ComputationGraph, NodeValue
 from .paper import Fill, Order, PaperBook
 from .pnl import Position, _add, _product
 from .portfolio import PaperPortfolio, PortfolioPnL
+
+
+def _empty_values() -> Mapping[str, NodeValue]:
+    return MappingProxyType({})
+
+
+class _Refusal(ValueError):
+    """A valid action cannot be sized from the current observations."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -38,13 +47,31 @@ class Context:
     fills: tuple[Fill, ...]
     books: Mapping[str, BookView]
     pnl: PortfolioPnL | None
+    values: Mapping[str, NodeValue] = field(default_factory=_empty_values)
 
     def __getitem__(self, symbol: str) -> BookView:
         return self.books[symbol]
 
 
+@dataclass(frozen=True, slots=True, eq=False)
+class ProjectedGoals(Mapping[str, Decimal]):
+    """Net quantities after all fills, with per-symbol bounds for partial execution."""
+
+    _net: Mapping[str, Decimal]
+    bounds: Mapping[str, tuple[Decimal, Decimal]]
+
+    def __getitem__(self, symbol: str) -> Decimal:
+        return self._net[symbol]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._net)
+
+    def __len__(self) -> int:
+        return len(self._net)
+
+
 Predicate = Callable[[Context], bool]
-Guard = Callable[[Context, Mapping[str, Decimal]], str | None]
+Guard = Callable[[Context, ProjectedGoals], str | None]
 Value = Decimal | Callable[[Context], Decimal]
 
 
@@ -136,10 +163,10 @@ class Target:
         def units(context: Context) -> Decimal:
             mark = context[symbol].position.mark
             if mark is None:
-                raise ValueError(f"weight requires a mark for {symbol}")
+                raise _Refusal(f"weight requires a mark for {symbol}")
             total = _amount(budget, context)
             if total < 0:
-                raise ValueError("budget cannot be negative")
+                raise _Refusal("budget cannot be negative")
             weight = _amount(fraction, context)
             # Exact division avoids rounding up to the next lot near a boundary.
             amount = Fraction(total) * abs(Fraction(weight))
@@ -164,8 +191,50 @@ class Target:
 
 
 @dataclass(frozen=True, slots=True)
+class GridLevel:
+    """One keyed post-only limit. Quantity specifies its original order size."""
+
+    key: str
+    side: Side
+    quantity: Value
+    limit: Value
+    reduce_only: bool = field(default=False, kw_only=True)
+
+    def __post_init__(self) -> None:
+        _name(self.key)
+        if self.side not in ("buy", "sell"):
+            raise ValueError("side must be buy or sell")
+        if type(self.reduce_only) is not bool:
+            raise TypeError("reduce_only must be a boolean")
+        for value in (self.quantity, self.limit):
+            if not callable(value):
+                _finite(value)
+                if value <= 0:
+                    raise ValueError("grid quantity and limit must be positive")
+
+
+@dataclass(frozen=True, slots=True)
+class Grid:
+    """Reconcile the complete set of working levels for one symbol."""
+
+    symbol: str
+    levels: tuple[GridLevel, ...]
+
+    def __post_init__(self) -> None:
+        _name(self.symbol)
+        levels = tuple(self.levels)
+        if not levels:
+            raise ValueError("a grid needs at least one level")
+        if not all(isinstance(level, GridLevel) for level in levels):
+            raise TypeError("expected GridLevel objects")
+        if len({level.key for level in levels}) != len(levels):
+            raise ValueError("duplicate grid level key")
+        object.__setattr__(self, "levels", levels)
+
+
+@dataclass(frozen=True, slots=True)
 class Cancel:
-    """Withdraw the working order and leave the current position unchanged."""
+    """Withdraw all working orders on a symbol and leave the position unchanged."""
 
     symbol: str
 
@@ -173,22 +242,26 @@ class Cancel:
         _name(self.symbol)
 
 
+Action = Target | Grid | Cancel
+
+
 @dataclass(frozen=True, slots=True)
 class _Rule:
     name: str
     condition: Predicate
-    actions: tuple[Target | Cancel, ...]
+    actions: tuple[Action, ...]
 
 
 @dataclass(frozen=True, slots=True)
 class OrderChange:
-    """Outcome for one named symbol. A cancellation has no position target."""
+    """Outcome for a position target or a single grid level."""
 
     symbol: str
     target: Decimal | None
     status: Literal["idle", "keep", "cancel", "submit", "replace"]
     order: Order | None = None
     cancelled: Order | None = None
+    key: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -201,19 +274,28 @@ class Step:
     changes: tuple[OrderChange, ...]
     pnl: PortfolioPnL | None
     reason: str | None = None
+    trace: tuple[tuple[str, NodeValue], ...] = ()
+
+    @property
+    def values(self) -> Mapping[str, NodeValue]:
+        """Look up node values while keeping the stored record serializable."""
+        return MappingProxyType(dict(self.trace))
 
 
 class StrategyBuilder:
     """Collect ordered rules and portfolio checks. Build snapshots the configuration."""
 
-    def __init__(self, *, history: int = 0) -> None:
+    def __init__(self, *, history: int = 0, graph: ComputationGraph | None = None) -> None:
         if type(history) is not int or history < 0:
             raise ValueError("history must be a nonnegative integer")
-        self._history = history
+        if graph is not None and not isinstance(graph, ComputationGraph):
+            raise TypeError("expected a ComputationGraph")
+        self._graph = graph
+        self._history = max(history, graph.history if graph is not None else 0)
         self._rules: dict[str, _Rule] = {}
         self._guards: list[Guard] = []
 
-    def when(self, name: str, condition: Predicate, *actions: Target | Cancel) -> StrategyBuilder:
+    def when(self, name: str, condition: Predicate, *actions: Action) -> StrategyBuilder:
         """Register a named rule. The first matching rule owns the whole decision."""
         _name(name)
         if name in self._rules:
@@ -221,8 +303,8 @@ class StrategyBuilder:
         _check_predicates((condition,))
         if not actions:
             raise ValueError("a rule needs at least one action")
-        if not all(isinstance(a, Target | Cancel) for a in actions):
-            raise TypeError("expected Target or Cancel")
+        if not all(isinstance(a, Action) for a in actions):
+            raise TypeError("expected Target, Grid or Cancel")
         if len({a.symbol for a in actions}) != len(actions):
             raise ValueError("at most one action per symbol in a rule")
         self._rules[name] = _Rule(name, condition, actions)
@@ -238,7 +320,9 @@ class StrategyBuilder:
     def build(self) -> Strategy:
         if not self._rules:
             raise ValueError("a strategy needs at least one rule")
-        return Strategy(tuple(self._rules.values()), tuple(self._guards), self._history)
+        return Strategy(
+            tuple(self._rules.values()), tuple(self._guards), self._history, self._graph
+        )
 
 
 @dataclass(frozen=True, slots=True)
@@ -248,6 +332,7 @@ class Strategy:
     _rules: tuple[_Rule, ...]
     _guards: tuple[Guard, ...]
     _history: int
+    graph: ComputationGraph | None = None
 
     def start(self, books: Iterable[PaperBook] | PaperPortfolio) -> StrategyRunner:
         """Take exclusive control of books with no pending orders."""
@@ -255,32 +340,33 @@ class Strategy:
         return StrategyRunner(self, portfolio)
 
 
-def _pending(view: BookView) -> Decimal:
-    """Final signed quantity if the one outstanding order fills completely."""
-    if not view.open_orders:
-        return view.position.qty
-    (order,) = view.open_orders
-    remainder = order.remaining
-    return _add(view.position.qty, remainder if order.side == "buy" else remainder.copy_negate())
-
-
 @dataclass(frozen=True, slots=True)
 class _Request:
-    target: Target
     side: Side
     size: Decimal
     limit: Decimal | None
+    post_only: bool
+    reduce_only: bool
+
+    @classmethod
+    def pending(cls, order: Order) -> _Request:
+        return cls(order.side, order.remaining, order.limit, False, order.reduce_only)
+
+    def matches(self, order: Order) -> bool:
+        # A target is a position delta. A grid size belongs to the original
+        # order, so an unchanged partial level never jumps back to full size.
+        size = order.remaining if order.key is None else order.quantity
+        return (
+            self.side == order.side
+            and self.size == size
+            and self.limit == order.limit
+            and self.reduce_only == order.reduce_only
+        )
 
     def rejection(self, view: BookView) -> str | None:
-        # The previous order on this symbol will be cancelled before submission.
-        qty = view.position.qty
-        if self.target.reduce_only and (
-            self.size > qty.copy_abs() or (qty > 0) != (self.side == "sell")
-        ):
-            return "reduce-only order would increase or reverse exposure"
         if self.limit is None and not view.has_snapshot:
             return "market order requires a snapshot"
-        if self.target.post_only:
+        if self.post_only:
             assert self.limit is not None
             levels = view.depth.asks if self.side == "buy" else view.depth.bids
             best = next((level.price for level in levels if level.external), None)
@@ -295,36 +381,85 @@ class _Request:
 class _Plan:
     change: OrderChange
     request: _Request | None = None
+    prior: Order | None = None
 
 
-def _plan(action: Target | Cancel, context: Context) -> _Plan:
+def _plan(action: Action, context: Context) -> Iterator[_Plan]:
     symbol = action.symbol
     view = context[symbol]
-    current = view.position.qty
-    old = view.open_orders[0] if view.open_orders else None
-    goal = None if isinstance(action, Cancel) else _amount(action.quantity, context)
-    if goal is None or goal == current:
-        return _Plan(OrderChange(symbol, goal, "cancel" if old else "idle"))
-    assert isinstance(action, Target)
-    delta = _add(goal, current.copy_negate())
-    side: Side = "buy" if delta > 0 else "sell"
-    size = delta.copy_abs()
-    limit = None if action.limit is None else _amount(action.limit, context)
-    if limit is not None and limit <= 0:
-        raise ValueError("limit must be positive")
-    # Post-only describes arrival. It does not change an already resting order.
-    if (
-        old
-        and old.side == side
-        and old.remaining == size
-        and old.limit == limit
-        and old.reduce_only == action.reduce_only
-    ):
-        return _Plan(OrderChange(symbol, goal, "keep", old))
-    return _Plan(
-        OrderChange(symbol, goal, "replace" if old else "submit"),
-        _Request(action, side, size, limit),
-    )
+    old = {order.key: order for order in view.open_orders}
+    goal = None
+    desired: dict[str | None, _Request] = {}
+    if isinstance(action, Grid):
+        for level in action.levels:
+            quantity = _amount(level.quantity, context)
+            limit = _amount(level.limit, context)
+            if quantity <= 0 or limit <= 0:
+                raise _Refusal(f"{symbol} level {level.key} requires positive size and limit")
+            desired[level.key] = _Request(level.side, quantity, limit, True, level.reduce_only)
+    elif isinstance(action, Target):
+        goal = _amount(action.quantity, context)
+        delta = _add(goal, view.position.qty.copy_negate())
+        if delta:
+            limit = None if action.limit is None else _amount(action.limit, context)
+            if limit is not None and limit <= 0:
+                raise _Refusal(f"{symbol} limit must be positive")
+            desired[None] = _Request(
+                "buy" if delta > 0 else "sell",
+                delta.copy_abs(),
+                limit,
+                action.post_only,
+                action.reduce_only,
+            )
+
+    if not desired and not old:
+        yield _Plan(OrderChange(symbol, goal, "idle"))
+    for key, request in desired.items():
+        prior = old.pop(key, None)
+        if prior and request.matches(prior):
+            yield _Plan(OrderChange(symbol, goal, "keep", prior, key=key))
+        else:
+            change = OrderChange(symbol, goal, "replace" if prior else "submit", key=key)
+            yield _Plan(change, request, prior)
+    for key, prior in old.items():
+        yield _Plan(OrderChange(symbol, goal, "cancel", key=key), prior=prior)
+
+
+def _project(context: Context, plans: tuple[_Plan, ...]) -> ProjectedGoals:
+    """Preflight the whole basket before cancelling or submitting anything."""
+    pending: dict[str, list[_Request]] = {}
+    for plan in plans:
+        symbol = plan.change.symbol
+        orders = pending.setdefault(symbol, [])
+        if plan.request:
+            reason = plan.request.rejection(context[symbol])
+            if reason:
+                raise _Refusal(f"{symbol}: {reason}")
+            orders.append(plan.request)
+        elif plan.change.order:  # Kept levels reserve just their unfilled remainder.
+            orders.append(_Request.pending(plan.change.order))
+
+    net, bounds = {}, {}
+    for symbol, view in context.books.items():
+        qty = view.position.qty
+        if symbol in pending:
+            orders = pending[symbol]
+            bids = [r.limit for r in orders if r.side == "buy" and r.limit is not None]
+            asks = [r.limit for r in orders if r.side == "sell" and r.limit is not None]
+            if bids and asks and max(bids) >= min(asks):
+                raise _Refusal(f"{symbol}: grid orders could self-trade")
+            exits = [r for r in orders if r.reduce_only]
+            if any((qty > 0) != (r.side == "sell") for r in exits) or (
+                _add(*(r.size for r in exits)) > qty.copy_abs()
+            ):
+                raise _Refusal(f"{symbol}: reduce-only orders exceed opposing exposure")
+        else:
+            orders = [_Request.pending(o) for o in view.open_orders]
+        buys = _add(*(r.size for r in orders if r.side == "buy"))
+        sells = _add(*(r.size for r in orders if r.side == "sell")).copy_negate()
+        net[symbol] = _add(qty, buys, sells)
+        bounds[symbol] = (_add(qty, sells), _add(qty, buys))
+    return ProjectedGoals(MappingProxyType(net), MappingProxyType(bounds))
 
 
 class StrategyRunner:
@@ -334,6 +469,10 @@ class StrategyRunner:
         self.portfolio = portfolio
         self._strategy = strategy
         self._symbols = portfolio.symbols
+        if strategy.graph is not None:
+            unknown = strategy.graph.symbols.difference(self._symbols)
+            if unknown:
+                raise ValueError(f"unknown symbol in graph: {sorted(unknown)}")
         self._prices = {s: deque(maxlen=strategy._history) for s in self._symbols}
         self._views: dict[str, BookView] = {}
         self._next_id = 0
@@ -382,46 +521,44 @@ class StrategyRunner:
     def _validate(self, context: Context, plans: tuple[_Plan, ...]) -> str | None:
         if not any(p.request for p in plans):
             return None
-        goals = {s: _pending(context[s]) for s in self._symbols}
-        for plan in plans:
-            s = plan.change.symbol
-            goal = plan.change.target
-            goals[s] = goal if goal is not None else context[s].position.qty
-            if plan.request:
-                reason = plan.request.rejection(context[s])
-                if reason:
-                    return f"{s}: {reason}"
+        goals = _project(context, plans)
         for guard in self._strategy._guards:
-            reason = guard(context, MappingProxyType(goals))
+            reason = guard(context, goals)
             if reason is not None:
                 if not isinstance(reason, str) or not reason.strip():
                     raise TypeError("guard must return a nonempty reason or None")
                 return reason
         return None
 
-    def _execute(self, plan: _Plan, fills: list[Fill]) -> OrderChange:
-        change = plan.change
-        if change.status in ("keep", "idle"):
-            return change
-        book = self.portfolio[change.symbol]
-        self._views.pop(change.symbol, None)
-        cancelled = None
-        if change.status in ("cancel", "replace"):
-            cancelled = book.cancel(book.open_orders[0].order_id)
-        order = None
-        if plan.request:
+    def _execute(self, plans: tuple[_Plan, ...], fills: list[Fill]) -> tuple[OrderChange, ...]:
+        # A new bid may cross a stale ask, or vice versa. Remove all stale
+        # orders first, leaving untouched levels in their original queues.
+        changes = [p.change for p in plans]
+        for i, plan in enumerate(plans):
+            if plan.prior:
+                symbol = plan.change.symbol
+                cancelled = self.portfolio[symbol].cancel(plan.prior.order_id)
+                self._views.pop(symbol, None)
+                changes[i] = replace(changes[i], cancelled=cancelled)
+        for i, plan in enumerate(plans):
             req = plan.request
+            if req is None:
+                continue
+            symbol = plan.change.symbol
+            book = self.portfolio[symbol]
             result = book.submit(
                 self._order_id(book),
                 req.side,
                 req.size,
                 limit=req.limit,
-                post_only=req.target.post_only,
-                reduce_only=req.target.reduce_only,
+                post_only=req.post_only,
+                reduce_only=req.reduce_only,
+                key=plan.change.key,
             )
-            order = result.order
+            self._views.pop(symbol, None)
+            changes[i] = replace(changes[i], order=result.order)
             fills.extend(result.fills)
-        return OrderChange(change.symbol, change.target, change.status, order, cancelled)
+        return tuple(changes)
 
     def apply(self, event: Event) -> Step:
         """Consume the event before evaluation. Record preflight refusals without routing."""
@@ -443,17 +580,30 @@ class StrategyRunner:
             return Step(event, None, fills, (), pnl, "portfolio is recovering a sequence gap")
         views = MappingProxyType({s: self._view(s) for s in self._symbols})
         context = Context(event, fills, views, pnl)
+        if self._strategy.graph is not None:
+            context = replace(context, values=self._strategy.graph.evaluate(context))
+        trace = tuple(context.values.items())
         for rule in self._strategy._rules:
             if not rule.condition(context):
                 continue
-            plans = tuple(_plan(a, context) for a in rule.actions)
-            reason = self._validate(context, plans)
+            try:
+                plans = tuple(p for action in rule.actions for p in _plan(action, context))
+                reason = self._validate(context, plans)
+            except _Refusal as error:
+                reason = str(error)
             if reason:
-                return Step(event, rule.name, fills, (), pnl, reason)
+                return Step(event, rule.name, fills, (), pnl, reason, trace)
             all_fills = list(fills)
-            changes = tuple(self._execute(p, all_fills) for p in plans)
-            return Step(event, rule.name, tuple(all_fills), changes, self._valuation())
-        return Step(event, None, fills, (), pnl)
+            changes = self._execute(plans, all_fills)
+            return Step(
+                event,
+                rule.name,
+                tuple(all_fills),
+                changes,
+                self._valuation(),
+                trace=trace,
+            )
+        return Step(event, None, fills, (), pnl, trace=trace)
 
     def replay(self, events: Iterable[Event]) -> Iterator[Step]:
         """Yield one step per accepted event without reading ahead."""

@@ -1,8 +1,10 @@
 """Independent market utilities with no runtime dependencies."""
 
 from .contracts import funding_cashflow, round_quantity
+from .declarative import StrategyGraph
 from .depth import Depth, Level
 from .feed import DepthUpdate, Event, Funding, Mark, Snapshot, Trade
+from .graph import ComputationGraph
 from .guards import long_only, max_gross
 from .paper import Fill, FillMode, Order, PaperBook, SequenceError, Submission
 from .pnl import Position
@@ -12,7 +14,10 @@ from .strategy import (
     BookView,
     Cancel,
     Context,
+    Grid,
+    GridLevel,
     OrderChange,
+    ProjectedGoals,
     Step,
     Strategy,
     StrategyBuilder,
@@ -28,6 +33,7 @@ from .windows import Window, as_of_index, walk_forward
 __all__ = [
     "BookView",
     "Cancel",
+    "ComputationGraph",
     "Context",
     "Depth",
     "DepthUpdate",
@@ -35,6 +41,8 @@ __all__ = [
     "Fill",
     "FillMode",
     "Funding",
+    "Grid",
+    "GridLevel",
     "Level",
     "Mark",
     "Order",
@@ -43,11 +51,13 @@ __all__ = [
     "PaperPortfolio",
     "PortfolioPnL",
     "Position",
+    "ProjectedGoals",
     "SequenceError",
     "Snapshot",
     "Step",
     "Strategy",
     "StrategyBuilder",
+    "StrategyGraph",
     "StrategyRunner",
     "Submission",
     "Target",

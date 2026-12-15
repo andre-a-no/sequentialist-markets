@@ -40,6 +40,11 @@ class PaperPortfolio:
     def __getitem__(self, symbol: str) -> PaperBook:
         return self._books[symbol]
 
+    @property
+    def symbols(self) -> tuple[str, ...]:
+        """Instruments in registration order."""
+        return tuple(self._books)
+
     def apply(self, event: Event) -> tuple[Fill, ...]:
         """Route one event. An unknown instrument raises KeyError."""
         return self[event.symbol].apply(event)

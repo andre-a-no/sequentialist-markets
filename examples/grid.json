@@ -1,0 +1,31 @@
+{
+  "version": 1,
+  "nodes": {
+    "tick": {"op": "event", "type": "mark", "symbol": "X"},
+    "price": {"op": "mark", "symbol": "X"},
+    "gap": {"op": "const", "value": "1"},
+    "bid1": {"op": "sub", "args": ["price", "gap"]},
+    "bid2": {"op": "sub", "args": ["bid1", "gap"]},
+    "ask1": {"op": "add", "args": ["price", "gap"]},
+    "ask2": {"op": "add", "args": ["ask1", "gap"]}
+  },
+  "rules": [
+    {
+      "name": "quote",
+      "when": "tick",
+      "actions": [
+        {
+          "type": "grid",
+          "symbol": "X",
+          "levels": [
+            {"key": "b1", "side": "buy", "quantity": "1", "limit": {"ref": "bid1"}},
+            {"key": "b2", "side": "buy", "quantity": "1", "limit": {"ref": "bid2"}},
+            {"key": "a1", "side": "sell", "quantity": "1", "limit": {"ref": "ask1"}},
+            {"key": "a2", "side": "sell", "quantity": "1", "limit": {"ref": "ask2"}}
+          ]
+        }
+      ]
+    }
+  ],
+  "guards": [{"type": "max_gross", "limit": "210"}]
+}

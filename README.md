@@ -24,6 +24,38 @@ Public data alone cannot guarantee an exchange fill.
 | `Position` | Track signed units, average cost, realized and unrealized P&L, fees and funding. |
 | `PaperPortfolio` | Route interleaved symbol events and total P&L in a common quote currency. |
 
+## Build a paper strategy
+
+[StrategyBuilder](docs/strategy-builder.md) combines ordered conditions, signed
+position targets, cancellations and portfolio checks. Run the same rules on
+individual events or replay a stream. Each step reports the chosen rule,
+orders, executions, P&L and any refusal. [Примеры на русском](docs/strategy-builder.ru.md).
+
+```python
+from decimal import Decimal as D
+from sequentialist_markets import (
+    Mark, PaperBook, StrategyBuilder, Target, Trade, long_only, max_gross, on,
+)
+
+strategy = (
+    StrategyBuilder()
+    .when("quote", on(Mark, "X"), Target("X", D(2), limit=D(9), post_only=True))
+    .guard(long_only)
+    .guard(max_gross(D(25)))
+    .build()
+)
+run = strategy.start([PaperBook("X")])
+step = run.apply(Mark("X", 0, D(10)))
+assert step.rule == "quote" and not step.fills
+assert not run.apply(Trade("X", 1, "sell", D(9), D(1))).fills
+assert run.apply(Trade("X", 2, "sell", D(8), D(1))).fills[0].quantity == 1
+assert run.portfolio["X"].open_orders[0].remaining == 1
+```
+
+Rules run after the observation. Each symbol has at most one working order
+in a strategy run. Legs can fill independently. Use a fresh set of books for
+each simulation. No exchange account or live connection is involved.
+
 ## Standalone functions
 
 | Function | Contract |
@@ -93,8 +125,9 @@ automatically establish a guarantee in another.
 ### This package's role
 
 The market utilities implement small, independently testable operations.
-Applications own their decisions, constraints and execution. This package
-provides no trading policy, order routing or performance guarantee.
+Applications supply their own decisions, constraints and data. The builder
+routes simulated orders only to in-memory books. No trading policy, live
+order routing or performance guarantee is included.
 
 The [planning overview](https://github.com/andre-a-no/sequentialist-markets/blob/docs/planned-scope-and-discovery/docs/overview.md)
 describes ideas beyond the public API listed above.

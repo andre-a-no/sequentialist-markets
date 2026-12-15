@@ -140,6 +140,11 @@ class PaperBook:
         return self._sequence
 
     @property
+    def has_snapshot(self) -> bool:
+        """Distinguish a known empty book from a trade-only feed."""
+        return self._market.initialized
+
+    @property
     def synchronized(self) -> bool:
         """False from a detected gap until all missing events have been replayed."""
         return self._gap_end is None
